@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://unpkg.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://0.peerjs.com wss://0.peerjs.com; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>沙丘疊駝賽 — 連線版</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js" integrity="sha384-nlUQ8ZqCbvStErob+biJNzSgltf6urV3VGqhfIfzhmg9RXmpeRm76ELw0pYnKlTR" crossorigin="anonymous"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="sun"></span>沙丘疊駝賽</div>
+  <div id="statusbar" class="statusbar"></div>
+</header>
+
+<!-- 大廳 -->
+<main id="lobby" class="screen">
+  <section class="card lobby-card" id="entry">
+    <h1>沙丘疊駝賽</h1>
+    <p class="sub">押注駱駝、擲骰競速，背上的駱駝一起走！2–8 人連線對戰。</p>
+    <label>你的暱稱<input id="nameInput" maxlength="12" placeholder="例如：小明"></label>
+    <div class="row">
+      <button id="hostBtn" class="btn primary">開新房間</button>
+    </div>
+    <div class="divider"><span>或加入朋友的房間</span></div>
+    <div class="row">
+      <input id="roomInput" maxlength="6" placeholder="房號（6 碼）" class="room-input">
+      <button id="joinBtn" class="btn">加入</button>
+    </div>
+    <p id="entryMsg" class="msg"></p>
+  </section>
+
+  <section class="card lobby-card hidden" id="room">
+    <h2>房間 <span id="roomCode" class="code"></span></h2>
+    <p class="sub">把房號或下面的連結傳給朋友：</p>
+    <div class="row">
+      <input id="inviteLink" readonly>
+      <button id="copyBtn" class="btn">複製</button>
+    </div>
+    <h3>玩家</h3>
+    <ul id="lobbyPlayers" class="lobby-players"></ul>
+    <button id="startBtn" class="btn primary hidden">開始遊戲</button>
+    <p id="roomMsg" class="msg"></p>
+  </section>
+
+  <section class="card rules">
+    <h3>玩法速覽</h3>
+    <ol>
+      <li>每回合從四個行動<b>擇一</b>：拿賽段下注牌、放沙漠板、擲金字塔骰（+1 元）、押總冠軍/總墊底。</li>
+      <li>駱駝移動時會<b>背著上方所有駱駝</b>一起走；落到有駱駝的格子就疊在最上面。</li>
+      <li>綠洲板讓駱駝多走 1 格（疊最上）、蜃樓板退 1 格（鑽最下）；被踩到時板主 +1 元。</li>
+      <li>5 顆骰都擲完 = 賽段結束：押中第一名得牌面值、押第二名得 1、其他 −1。</li>
+      <li>有駱駝越過終點即結束：總冠軍/墊底押對依先後得 8/5/3/2/1，押錯 −1。錢最多者勝！</li>
+    </ol>
+  </section>
+</main>
+
+<!-- 遊戲 -->
+<main id="game" class="screen hidden">
+  <div class="board-wrap">
+    <div id="turnBanner" class="turn-banner"></div>
+    <div id="track" class="track"></div>
+    <div id="rollFx" class="roll-fx"></div>
+  </div>
+
+  <div class="panels">
+    <section class="card panel">
+      <h3>賽段下注牌 <small>（押這個賽段的第一名）</small></h3>
+      <div id="legBets" class="leg-bets"></div>
+    </section>
+
+    <section class="card panel">
+      <h3>金字塔 <small id="diceLeft"></small></h3>
+      <div id="rolledDice" class="dice-row"></div>
+      <button id="rollBtn" class="btn primary wide">擲骰（+1 元）</button>
+    </section>
+
+    <section class="card panel">
+      <h3>沙漠板 <small>選一種，再點賽道上亮起的格子</small></h3>
+      <div class="row">
+        <button id="oasisBtn" class="btn tile-btn oasis">綠洲 +1</button>
+        <button id="mirageBtn" class="btn tile-btn mirage">蜃樓 −1</button>
+      </div>
+    </section>
+
+    <section class="card panel">
+      <h3>總冠軍 / 總墊底 <small>每色限押一次（秘密）</small></h3>
+      <div id="overallBets" class="overall"></div>
+    </section>
+
+    <section class="card panel">
+      <h3>玩家</h3>
+      <div id="players" class="players"></div>
+      <button id="skipBtn" class="btn hidden wide">跳過離線玩家的回合</button>
+    </section>
+
+    <section class="card panel">
+      <h3>紀錄</h3>
+      <ol id="log" class="log"></ol>
+    </section>
+  </div>
+</main>
+
+<div id="modal" class="modal hidden">
+  <div class="modal-box card">
+    <div id="modalBody"></div>
+    <button id="modalClose" class="btn primary">知道了</button>
+  </div>
+</div>
+<div id="toast" class="toast"></div>
+
+<script src="game.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
