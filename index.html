@@ -109,6 +109,13 @@
     <button id="modalClose" class="btn primary">知道了</button>
   </div>
 </div>
+<!-- 彈幕 -->
+<div id="danmakuLayer" class="danmaku-layer" aria-live="polite"></div>
+<div id="danmakuBar" class="danmaku-bar hidden">
+  <input id="danmakuInput" maxlength="30" placeholder="發彈幕（30 字內）" aria-label="彈幕內容" autocomplete="off" enterkeyhint="send">
+  <button id="danmakuSend" class="btn primary">發送</button>
+  <button id="danmakuToggle" class="btn"></button>
+</div>
 <div id="toast" class="toast"></div>
 
 <script src="game.js"></script>

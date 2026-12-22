@@ -172,7 +172,12 @@
       .map((p) => ({ id: p.id, name: p.name, money: p.money, win: deltas[p.id].win, lose: deltas[p.id].lose }))
       .sort((a, b) => b.money - a.money);
     state.finalResult = { winner, loser, standings };
-    state.log.push('比賽結束！總冠軍 ' + cname(winner) + '、總墊底 ' + cname(loser) + '。贏家：' + standings[0].name);
+    state.log.push('比賽結束！總冠軍 ' + cname(winner) + '、總墊底 ' + cname(loser) + '。贏家：' + winnerNames(standings));
+  }
+
+  // 金額最高的玩家；同分時並列
+  function winnerNames(standings) {
+    return standings.filter((s) => s.money === standings[0].money).map((s) => s.name).join('、');
   }
 
   function nextTurn(state) {
@@ -372,6 +377,10 @@
     // 冠軍 white：b 先押 +8、a 後押 +5；墊底是最下面的 blue：a 押 green −1、b 押 blue +8
     check('總冠軍/墊底依序 8/5，猜錯 −1', s.players[1].money === 3 + 8 + 8 && s.players[0].money === 3 + 5 - 1);
 
+    // 同分並列
+    check('同分時並列贏家', winnerNames([{ name: 'A', money: 9 }, { name: 'B', money: 9 }, { name: 'C', money: 4 }]) === 'A、B');
+    check('沒有同分時只有一位贏家', winnerNames([{ name: 'A', money: 9 }, { name: 'B', money: 8 }]) === 'A');
+
     // 完整模擬數局不出錯
     let okRuns = 0;
     for (let g = 0; g < 200; g++) {
@@ -403,6 +412,6 @@
 
   global.DuneGame = {
     CAMELS, CAMEL_NAMES, TRACK_LEN, cname,
-    createGame, applyAction, viewFor, ranking, findCamel, validTilePositions, canPlaceTile, selfTest,
+    createGame, applyAction, viewFor, ranking, findCamel, validTilePositions, canPlaceTile, winnerNames, selfTest,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

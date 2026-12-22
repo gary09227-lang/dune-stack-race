@@ -10,6 +10,12 @@
   const MAX_RETRIES = 20;          // 訪客斷線後最多自動重連次數
   const RATE_WINDOW = 5000, RATE_MAX = 40; // 每條連線 5 秒內最多處理的訊息數
 
+  const DANMAKU_MAX = 30;          // 彈幕字數上限
+  const DANMAKU_COOLDOWN = 1000;   // 自己兩則彈幕的最短間隔（毫秒）
+  const DANMAKU_HOST_GAP = 500;    // 房主端的限速，放寬一點以容許網路延遲造成的擠壓
+  const DANMAKU_LANE = 36;         // 每條彈幕軌道的高度（px）
+  const DANMAKU_ACTIVE = 40;       // 畫面上（含排隊中）最多幾則，超過就丟棄
+
   function randStr(n, alphabet) {
     const a = alphabet || 'abcdefghijkmnpqrstuvwxyz23456789';
     const buf = new Uint32Array(n);
@@ -21,6 +27,10 @@
   // 去除控制字元、限制長度
   const cleanName = (s) => String(s == null ? '' : s).replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e]/g, '').trim().slice(0, 12);
 
+  // 彈幕文字：同上，但保留 \u200d，組合型 emoji 才不會被拆開
+  const cleanDanmaku = (s) => Array.from(String(s == null ? '' : s).slice(0, 200)
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b\u200c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, ' ')).slice(0, DANMAKU_MAX).join('').trim();
+
   // 每個分頁一個身分（重新整理仍保留，可重連）
   let myId = sessionStorage.getItem('dune.id');
   if (!myId || !/^p[a-z0-9]{8,16}$/.test(myId)) { myId = 'p' + randStr(12); sessionStorage.setItem('dune.id', myId); }
@@ -29,6 +39,8 @@
     role: null, peer: null, conn: null, conns: new Map(), tokens: {},
     room: null, myName: '', lobby: [], game: null, view: null,
     tileMode: null, shownLeg: 0, shownFinal: false, animSeq: 0, disconnected: false, retries: 0,
+    danmakuAt: {}, // 房主用：每位玩家上次發彈幕的時間
+    gameNo: 0, // 第幾局（房主每開一局 +1，訪客用來判斷是否換新局）
   };
 
   /* ---------- 收到房主資料時的檢查（防止格式錯誤或惡意資料弄壞畫面） ---------- */
@@ -214,6 +226,9 @@
     if (msg.type === 'action') {
       const err = hostApply(info.pid, msg.action || {});
       if (err) conn.send({ type: 'error', msg: err });
+    } else if (msg.type === 'danmaku') {
+      const err = hostDanmaku(info.pid, msg.text);
+      if (err) conn.send({ type: 'error', msg: err });
     }
   }
 
@@ -250,11 +265,28 @@
     return null;
   }
 
+  // 名字由房主依身分填入，訪客無法冒用別人的名字發彈幕
+  function hostDanmaku(pid, rawText) {
+    const p = S.lobby.find((x) => x.id === pid);
+    const text = cleanDanmaku(rawText);
+    if (!p || !text) return null;
+    const now = performance.now(); // 不受系統時間調整影響
+    if (now - (S.danmakuAt[pid] ?? -Infinity) < DANMAKU_HOST_GAP) return '彈幕發太快了，等一下再發';
+    S.danmakuAt[pid] = now;
+    for (const conn of S.conns.keys()) {
+      if (!conn.open) continue;
+      try { conn.send({ type: 'danmaku', id: pid, name: p.name, text }); } catch (e) { /* ignore */ }
+    }
+    showDanmaku(pid, p.name, text);
+    return null;
+  }
+
   function hostStart() {
     const players = S.lobby.filter((p) => p.online);
     if (players.length < 2) { $('roomMsg').textContent = '至少需要 2 位玩家'; return; }
     S.lobby = players;
     S.game = G.createGame(players.map((p) => ({ id: p.id, name: p.name })));
+    S.gameNo++;
     S.shownLeg = 0;
     S.shownFinal = false;
     broadcast();
@@ -265,7 +297,7 @@
       if (!conn.open) continue;
       try {
         conn.send({
-          type: 'state', room: S.room, lobby: S.lobby,
+          type: 'state', room: S.room, lobby: S.lobby, gameNo: S.gameNo,
           view: S.game ? G.viewFor(S.game, info.pid) : null,
         });
       } catch (e) { /* ignore */ }
@@ -327,11 +359,21 @@
       if (msg.type === 'state') {
         S.lobby = sanitizeLobby(msg.lobby);
         S.view = sanitizeView(msg.view);
-        if (!S.view) { S.shownLeg = 0; S.shownFinal = false; }
+        const gameNo = toInt(msg.gameNo, 0, 1e9);
+        if (!S.view || gameNo !== S.gameNo) {
+          // 換新局：清掉上一局的結算紀錄，並關閉還開著的結算視窗
+          S.gameNo = gameNo;
+          S.shownLeg = 0;
+          S.shownFinal = false;
+          S.animSeq = 0;
+          $('modal').classList.add('hidden');
+        }
         showRoom();
         try { render(); } catch (e) { console.warn('render failed', e); }
       } else if (msg.type === 'welcome') {
         if (typeof msg.token === 'string' && /^[a-z0-9]{8,64}$/.test(msg.token)) sessionStorage.setItem('dune.token.' + S.room, msg.token);
+      } else if (msg.type === 'danmaku') {
+        showDanmaku(toStr(msg.id, 24), cleanName(msg.name) || '玩家', cleanDanmaku(msg.text));
       } else if (msg.type === 'error') {
         toast(toStr(msg.msg, 80));
       } else if (msg.type === 'reject') {
@@ -355,13 +397,83 @@
 
   /* ================= 行動 ================= */
   function act(action) {
+    S.tileMode = null; // 先清掉，房主端才不會在重畫後還亮著
     if (S.role === 'host') {
       const err = hostApply(myId, action);
       if (err) toast(err);
     } else if (S.conn && S.conn.open) {
       S.conn.send({ type: 'action', action });
     } else toast('尚未連上房主');
-    S.tileMode = null;
+  }
+
+  /* ================= 彈幕 ================= */
+  let danmakuOn = localStorage.getItem('dune.danmaku') !== 'off';
+  let danmakuSentAt = -Infinity;
+  let laneFreeAt = []; // 每條軌道何時可以放下一則
+
+  function sendDanmaku() {
+    const input = $('danmakuInput');
+    const text = cleanDanmaku(input.value);
+    if (!text) { input.value = ''; return; }
+    const now = performance.now();
+    if (now - danmakuSentAt < DANMAKU_COOLDOWN) { toast('彈幕發太快了，等一下再發'); return; }
+    if (S.role === 'host') {
+      const err = hostDanmaku(myId, text);
+      if (err) { toast(err); return; }
+    } else if (S.conn && S.conn.open) {
+      S.conn.send({ type: 'danmaku', text });
+    } else { toast('尚未連上房主'); return; }
+    danmakuSentAt = now;
+    input.value = '';
+    if (!danmakuOn) setDanmakuOn(true); // 自己發了就打開，不然會看不到
+  }
+
+  function showDanmaku(pid, name, text) {
+    const layer = $('danmakuLayer');
+    if (!danmakuOn || !text || layer.childElementCount >= DANMAKU_ACTIVE) return;
+    const el = document.createElement('div');
+    el.className = 'danmaku' + (pid === myId ? ' mine' : '');
+    const who = document.createElement('b');
+    who.textContent = name + '：';
+    el.append(who, text);
+    layer.appendChild(el);
+
+    // 選最早空出來的軌道；全滿時排隊，等前一則的尾巴進場後再出發
+    const now = performance.now();
+    const lanes = Math.max(1, Math.floor(layer.clientHeight / DANMAKU_LANE));
+    let lane = 0;
+    for (let i = 0; i < lanes; i++) {
+      const free = laneFreeAt[i] || 0;
+      if (free <= now) { lane = i; break; }
+      if (free < laneFreeAt[lane]) lane = i;
+    }
+    const delay = Math.max(0, (laneFreeAt[lane] || 0) - now);
+    el.style.top = lane * DANMAKU_LANE + 'px';
+
+    const W = layer.clientWidth, w = el.offsetWidth;
+    let anim;
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      // 系統設定減少動態時，改為原地淡入淡出
+      el.style.left = Math.max(0, (W - w) / 2) + 'px';
+      anim = el.animate([{ opacity: 0 }, { opacity: 1, offset: 0.1 }, { opacity: 1, offset: 0.9 }, { opacity: 0 }],
+        { duration: 4000, delay, fill: 'both' });
+      laneFreeAt[lane] = now + delay + 4000;
+    } else {
+      // 所有彈幕速度相同，同一軌道才不會追撞
+      const speed = Math.max(80, W / 7); // px／秒
+      anim = el.animate([{ transform: 'translateX(' + W + 'px)' }, { transform: 'translateX(' + -w + 'px)' }],
+        { duration: (W + w) / speed * 1000, delay, fill: 'both' });
+      laneFreeAt[lane] = now + delay + (w + 40) / speed * 1000;
+    }
+    anim.onfinish = () => el.remove();
+  }
+
+  function setDanmakuOn(on) {
+    danmakuOn = on;
+    localStorage.setItem('dune.danmaku', on ? 'on' : 'off');
+    if (!on) { $('danmakuLayer').textContent = ''; laneFreeAt = []; }
+    $('danmakuToggle').textContent = on ? '彈幕：開' : '彈幕：關';
+    $('danmakuToggle').setAttribute('aria-pressed', String(on));
   }
 
   /* ================= 畫面 ================= */
@@ -416,7 +528,7 @@
       const t = v.tiles[pos];
       if (t) {
         const owner = v.players.find((p) => p.id === t.owner);
-        inner += '<div class="tile-marker ' + t.type + '">' + (t.type === 'oasis' ? '綠洲+1' : '蜃樓−1') +
+        inner += '<div class="tile-marker ' + t.type + '">' + (t.type === 'oasis' ? '<span>綠洲</span><span>+1</span>' : '<span>蜃樓</span><span>−1</span>') +
           '<small>' + esc(owner ? owner.name : '') + '</small></div>';
       }
       html += '<div class="' + cls.join(' ') + '" data-pos="' + pos + '" style="grid-row:' + r + ';grid-column:' + c + '">' + inner + '</div>';
@@ -443,7 +555,7 @@
     // 回合提示
     const banner = $('turnBanner');
     if (v.phase === 'ended') {
-      banner.textContent = '🏁 比賽結束！贏家：' + v.finalResult.standings[0].name;
+      banner.textContent = '🏁 比賽結束！贏家：' + G.winnerNames(v.finalResult.standings);
       banner.className = 'turn-banner';
     } else if (mine) {
       banner.textContent = '輪到你了！' + (S.tileMode ? '（請點亮起的格子放' + (S.tileMode === 'oasis' ? '綠洲' : '蜃樓') + '）' : '選一個行動');
@@ -547,7 +659,7 @@
     let html = '<h2>🏁 比賽結束</h2><p>總冠軍：' + G.cname(f.winner) + '　總墊底：' + G.cname(f.loser) + '</p>';
     if (leg) html += '<p class="sub">最後賽段：' + leg.rows.map((x) => esc(x.name) + ' ' + (x.delta > 0 ? '+' : '') + x.delta).join('、') + '</p>';
     html += '<table><tr><th>名次</th><th>玩家</th><th>總冠軍</th><th>總墊底</th><th>金額</th></tr>' +
-      f.standings.map((s, i) => '<tr><td>' + (i + 1) + '</td><td>' + esc(s.name) + '</td><td>' + (esc(s.win.join('、')) || '—') +
+      f.standings.map((s) => '<tr><td>' + (1 + f.standings.filter((x) => x.money > s.money).length) + '</td><td>' + esc(s.name) + '</td><td>' + (esc(s.win.join('、')) || '—') +
         '</td><td>' + (esc(s.lose.join('、')) || '—') + '</td><td><b>' + toInt(s.money, 0, 9999) + '</b></td></tr>').join('') + '</table>';
     if (S.role === 'host') html += '<button id="againBtn" class="btn wide">再玩一局（同一批在線玩家）</button>';
     else html += '<p class="sub">等房主開新的一局…</p>';
@@ -570,6 +682,9 @@
   }
 
   function render() {
+    const inRoom = S.lobby.length > 0;
+    $('danmakuBar').classList.toggle('hidden', !inRoom);
+    document.body.classList.toggle('has-danmaku', inRoom);
     if (S.view) {
       $('lobby').classList.add('hidden');
       $('game').classList.remove('hidden');
@@ -596,8 +711,14 @@
   };
   $('rollBtn').onclick = () => act({ type: 'roll' });
   $('skipBtn').onclick = () => act({ type: 'skip' });
-  $('oasisBtn').onclick = () => { S.tileMode = S.tileMode === 'oasis' ? null : 'oasis'; render(); };
-  $('mirageBtn').onclick = () => { S.tileMode = S.tileMode === 'mirage' ? null : 'mirage'; render(); };
+  function pickTile(type) {
+    S.tileMode = S.tileMode === type ? null : type;
+    render();
+    // 手機上賽道可能在畫面外，捲回來讓玩家點格子
+    if (S.tileMode) $('track').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+  $('oasisBtn').onclick = () => pickTile('oasis');
+  $('mirageBtn').onclick = () => pickTile('mirage');
   $('legBets').onclick = (e) => { const b = e.target.closest('[data-leg]'); if (b && !b.disabled) act({ type: 'legBet', camel: b.dataset.leg }); };
   $('overallBets').onclick = (e) => {
     const b = e.target.closest('[data-overall]');
@@ -609,6 +730,13 @@
     const c = e.target.closest('.can-place');
     if (c && S.tileMode) act({ type: 'tile', pos: +c.dataset.pos, tileType: S.tileMode });
   };
+  $('danmakuSend').onclick = sendDanmaku;
+  $('danmakuInput').addEventListener('keydown', (e) => {
+    // 注音等輸入法選字時的 Enter 不算送出（Safari 用 keyCode 229 判斷）
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) sendDanmaku();
+  });
+  $('danmakuToggle').onclick = () => setDanmakuOn(!danmakuOn);
+  setDanmakuOn(danmakuOn);
   $('modalClose').onclick = () => $('modal').classList.add('hidden');
   window.addEventListener('beforeunload', (e) => {
     if (S.role === 'host' && S.game && S.game.phase === 'playing') { e.preventDefault(); e.returnValue = ''; }
