@@ -23,6 +23,7 @@
     <label>你的暱稱<input id="nameInput" maxlength="12" placeholder="例如：小明"></label>
     <div class="row">
       <button id="hostBtn" class="btn primary">開新房間</button>
+      <button id="soloBtn" class="btn">電腦模式（單人）</button>
     </div>
     <div class="divider"><span>或加入朋友的房間</span></div>
     <div class="row">
@@ -33,16 +34,22 @@
   </section>
 
   <section class="card lobby-card hidden" id="room">
-    <h2>房間 <span id="roomCode" class="code"></span></h2>
-    <p class="sub">把房號或下面的連結傳給朋友：</p>
-    <div class="row">
-      <input id="inviteLink" readonly>
-      <button id="copyBtn" class="btn">複製</button>
+    <h2><span id="roomTitle">房間</span> <span id="roomCode" class="code"></span></h2>
+    <div id="inviteBox">
+      <p class="sub">把房號或下面的連結傳給朋友：</p>
+      <div class="row">
+        <input id="inviteLink" readonly>
+        <button id="copyBtn" class="btn">複製</button>
+      </div>
     </div>
     <h3>玩家</h3>
     <ul id="lobbyPlayers" class="lobby-players"></ul>
-    <button id="startBtn" class="btn primary hidden">開始遊戲</button>
+    <div class="row">
+      <button id="startBtn" class="btn primary hidden">開始遊戲</button>
+      <button id="addBotBtn" class="btn hidden">＋ 加入電腦</button>
+    </div>
     <p id="roomMsg" class="msg"></p>
+    <button class="btn" data-leave>離開房間</button>
   </section>
 
   <section class="card rules">
@@ -62,22 +69,25 @@
   <div class="board-wrap">
     <div id="turnBanner" class="turn-banner"></div>
     <div id="track" class="track"></div>
-    <div id="rollFx" class="roll-fx"></div>
+    <div class="roll-row">
+      <div id="rollFx" class="roll-fx"></div>
+      <button id="detailBtn" class="btn only-m">詳情</button>
+    </div>
   </div>
 
   <div class="panels">
-    <section class="card panel">
-      <h3>賽段下注牌 <small>（押這個賽段的第一名）</small></h3>
+    <section class="card panel p-leg">
+      <h3><span>賽段</span><span>下注牌</span> <small>（押這個賽段的第一名）</small></h3>
       <div id="legBets" class="leg-bets"></div>
     </section>
 
-    <section class="card panel">
+    <section class="card panel p-dice">
       <h3>金字塔 <small id="diceLeft"></small></h3>
       <div id="rolledDice" class="dice-row"></div>
       <button id="rollBtn" class="btn primary wide">擲骰（+1 元）</button>
     </section>
 
-    <section class="card panel">
+    <section class="card panel p-tile">
       <h3>沙漠板 <small>選一種，再點賽道上亮起的格子</small></h3>
       <div class="row">
         <button id="oasisBtn" class="btn tile-btn oasis">綠洲 +1</button>
@@ -85,23 +95,30 @@
       </div>
     </section>
 
-    <section class="card panel">
+    <section class="card panel p-overall">
       <h3>總冠軍 / 總墊底 <small>每色限押一次（秘密）</small></h3>
       <div id="overallBets" class="overall"></div>
     </section>
 
-    <section class="card panel">
+    <section class="card panel p-players">
       <h3>玩家</h3>
       <div id="players" class="players"></div>
       <button id="skipBtn" class="btn hidden wide">跳過離線玩家的回合</button>
     </section>
 
-    <section class="card panel">
+    <section class="card panel p-log">
       <h3>紀錄</h3>
       <ol id="log" class="log"></ol>
+      <button class="btn wide" data-leave>離開房間</button>
     </section>
   </div>
 </main>
+
+<!-- 斷線提示 -->
+<div id="netBar" class="net-bar hidden" role="status">
+  <span id="netMsg"></span>
+  <button id="reconnectBtn" class="btn">重新連線</button>
+</div>
 
 <div id="modal" class="modal hidden">
   <div class="modal-box card">
@@ -112,9 +129,10 @@
 <!-- 彈幕 -->
 <div id="danmakuLayer" class="danmaku-layer" aria-live="polite"></div>
 <div id="danmakuBar" class="danmaku-bar hidden">
-  <input id="danmakuInput" maxlength="30" placeholder="發彈幕（30 字內）" aria-label="彈幕內容" autocomplete="off" enterkeyhint="send">
+  <input id="danmakuInput" maxlength="30" placeholder="發彈幕" aria-label="彈幕內容" autocomplete="off" enterkeyhint="send">
   <button id="danmakuSend" class="btn primary">發送</button>
   <button id="danmakuToggle" class="btn"></button>
+  <button id="voiceToggle" class="btn hidden"></button>
 </div>
 <div id="toast" class="toast"></div>
 

@@ -7,7 +7,14 @@
   const PREFIX = 'dune-stack-race-';
   const COLORS = { white: '#f6f3ec', yellow: '#f2c94c', orange: '#ee8a3c', green: '#5fbf85', blue: '#4e95d0' };
 
-  const MAX_RETRIES = 20;          // 訪客斷線後最多自動重連次數
+  const MAX_RETRIES = 20;          // 訪客斷線後最多自動重連次數，之後改由玩家按「重新連線」
+  const RETRY_DELAYS = [1000, 2000, 3000, 5000, 8000, 10000]; // 每次重試前等多久，最後一個值一直沿用
+  const JOIN_TIMEOUT = 10000;      // 連線嘗試多久沒成功就放棄，換新的連線再試
+  const PING_EVERY = 5000;         // 訪客多久向房主報到一次
+  const GUEST_STALE = 15000;       // 訪客多久沒收到房主任何訊息，就視為斷線
+  const HOST_STALE = 20000;        // 房主多久沒收到某位訪客任何訊息，就視為離線
+  const SAVE_KEY = 'dune.save';    // 房主存檔（只存在這個分頁，重新整理後可接回）
+  const SAVE_MAX_AGE = 6 * 3600 * 1000;
   const RATE_WINDOW = 5000, RATE_MAX = 40; // 每條連線 5 秒內最多處理的訊息數
 
   const DANMAKU_MAX = 30;          // 彈幕字數上限
@@ -15,6 +22,11 @@
   const DANMAKU_HOST_GAP = 500;    // 房主端的限速，放寬一點以容許網路延遲造成的擠壓
   const DANMAKU_LANE = 36;         // 每條彈幕軌道的高度（px）
   const DANMAKU_ACTIVE = 40;       // 畫面上（含排隊中）最多幾則，超過就丟棄
+
+  const VOICE_QUEUE = 3;           // 語音最多排幾則，超過就略過最舊的
+  const VOICE_STALE = 15000;       // 排隊太久的彈幕不唸（毫秒）
+  const BOT_DELAY = 1400;          // 電腦玩家每一步前的停頓（毫秒），讓大家看得清楚
+  const MAX_PLAYERS = 8;
 
   function randStr(n, alphabet) {
     const a = alphabet || 'abcdefghijkmnpqrstuvwxyz23456789';
@@ -36,10 +48,15 @@
   if (!myId || !/^p[a-z0-9]{8,16}$/.test(myId)) { myId = 'p' + randStr(12); sessionStorage.setItem('dune.id', myId); }
 
   const S = {
+    joined: false, rejected: false, reconnectTimer: null, joinTimer: null, // 訪客連線狀態
+    reopening: false, leaving: false, // 房主：重新整理後正在用原房號重開房間
     role: null, peer: null, conn: null, conns: new Map(), tokens: {},
     room: null, myName: '', lobby: [], game: null, view: null,
     tileMode: null, shownLeg: 0, shownFinal: false, animSeq: 0, disconnected: false, retries: 0,
     danmakuAt: {}, // 房主用：每位玩家上次發彈幕的時間
+    solo: false, // 電腦模式：不連線，只有自己和電腦
+    botTimer: null,
+    detail: false, // 手機版「詳情」視窗是否開著
     gameNo: 0, // 第幾局（房主每開一局 +1，訪客用來判斷是否換新局）
   };
 
@@ -51,7 +68,7 @@
 
   function sanitizeLobby(l) {
     return arr(l, 8).filter((p) => p && typeof p === 'object').map((p) => ({
-      id: toStr(p.id, 24), name: cleanName(p.name) || '玩家', online: !!p.online, host: !!p.host,
+      id: toStr(p.id, 24), name: cleanName(p.name) || '玩家', online: !!p.online, host: !!p.host, bot: !!p.bot,
     }));
   }
 
@@ -140,7 +157,8 @@
   }
   function setRoomInUrl(code) {
     const u = new URL(location.href);
-    u.searchParams.set('room', code);
+    if (code) u.searchParams.set('room', code);
+    else u.searchParams.delete('room');
     history.replaceState(null, '', u.toString());
   }
   function needPeer() {
@@ -151,18 +169,46 @@
     return true;
   }
 
+  // 和配對伺服器斷線時自動接回，間隔逐漸拉長。已經建立的玩家連線不受影響
+  function keepSignalling(peer) {
+    let n = 0, timer = null;
+    const again = () => {
+      timer = null;
+      if (S.peer !== peer || peer.destroyed || !peer.disconnected) return;
+      try { peer.reconnect(); } catch (e) { /* ignore */ }
+    };
+    peer.on('open', () => { n = 0; });
+    peer.on('disconnected', () => {
+      if (peer.destroyed || timer) return;
+      timer = setTimeout(again, Math.min(15000, 1000 * 2 ** n++));
+    });
+    peer._wake = () => { n = 0; clearTimeout(timer); again(); };
+  }
+
   /* ================= 房主 ================= */
   function startHost() {
     const name = getName();
     if (!name || !needPeer()) return;
     S.role = 'host';
+    S.solo = false;
     S.myName = name;
     S.room = genCode();
     $('entryMsg').textContent = '建立房間中…';
+    openHostPeer(false);
+  }
+
+  // resume：重新整理後用原房號重開；這時名單和遊戲已從存檔還原
+  function openHostPeer(resume, tries) {
     const peer = new Peer(PREFIX + S.room);
+    let opened = false;
     S.peer = peer;
+    keepSignalling(peer);
     peer.on('open', () => {
-      S.lobby = [{ id: myId, name, online: true, host: true }];
+      // 每次接回配對伺服器都會觸發 open，只有第一次才初始化，否則會把玩家名單清空
+      if (opened || S.peer !== peer) return;
+      opened = true;
+      S.reopening = false;
+      if (!resume) S.lobby = [{ id: myId, name: S.myName, online: true, host: true }];
       setRoomInUrl(S.room);
       sessionStorage.setItem('dune.hostRoom', S.room);
       showRoom();
@@ -172,6 +218,7 @@
       conn._rate = { start: Date.now(), n: 0 };
       conn.on('data', (msg) => {
         const r = conn._rate, now = Date.now();
+        conn._seen = now;
         if (now - r.start > RATE_WINDOW) { r.start = now; r.n = 0; }
         if (++r.n > RATE_MAX) return; // 訊息太多，丟棄
         try { hostOnData(conn, msg); } catch (e) { console.warn('bad message', e); }
@@ -181,13 +228,126 @@
       // 10 秒內沒有完成加入的連線直接關閉
       setTimeout(() => { if (!S.conns.has(conn)) { try { conn.close(); } catch (e) { /* ignore */ } } }, 10000);
     });
-    peer.on('disconnected', () => { try { peer.reconnect(); } catch (e) { /* ignore */ } });
     peer.on('error', (err) => {
+      if (S.peer !== peer || err.type === 'peer-unavailable') return;
+      if (opened) return; // 已開房：交給 keepSignalling 處理，不打擾玩家
+      if (resume) {
+        // 伺服器可能還留著重新整理前的連線，稍等再用同一個房號試
+        if (!peer.destroyed && err.type !== 'unavailable-id') return;
+        const n = (tries || 0) + 1;
+        peer.destroy();
+        if (n > 30) { S.reopening = false; render(); toast('無法重新開啟房間，請檢查網路後重新整理'); return; }
+        setTimeout(() => { if (S.peer === peer) openHostPeer(true, n); }, 4000);
+        return;
+      }
       if (err.type === 'unavailable-id') { peer.destroy(); startHost(); return; }
-      if (err.type === 'peer-unavailable') return;
       $('entryMsg').textContent = '連線錯誤：' + err.type;
       toast('連線錯誤：' + err.type);
     });
+  }
+
+  /* ---------- 房主存檔 ---------- */
+  function saveHost() {
+    try {
+      sessionStorage.setItem(SAVE_KEY, JSON.stringify({
+        at: Date.now(), id: myId, name: S.myName, room: S.room, solo: S.solo,
+        lobby: S.lobby, game: S.game, gameNo: S.gameNo, tokens: S.tokens,
+      }));
+    } catch (e) { /* 空間不足等情況：不影響遊戲進行 */ }
+  }
+
+  function clearSave() { sessionStorage.removeItem(SAVE_KEY); }
+
+  function resumeHost(roomParam) {
+    let d = null;
+    try { d = JSON.parse(sessionStorage.getItem(SAVE_KEY)); } catch (e) { /* ignore */ }
+    if (!d || d.id !== myId || !Array.isArray(d.lobby) || Date.now() - d.at > SAVE_MAX_AGE) return false;
+    if (d.solo ? roomParam : d.room !== roomParam) return false; // 網址是別的房間
+    if (!d.solo && !needPeer()) return false;
+    S.role = 'host';
+    S.solo = !!d.solo;
+    S.myName = d.name;
+    S.room = d.room;
+    S.tokens = d.tokens || {};
+    S.gameNo = d.gameNo;
+    S.game = d.game;
+    // 遊戲中保留所有人、等他們連回來；還沒開始就讓他們重新加入
+    S.lobby = d.lobby.filter((p) => S.game || p.host || p.bot).map((p) => ({ ...p, online: !!(p.host || p.bot) }));
+    if (S.game) {
+      S.shownLeg = S.game.leg - 1;
+      S.animSeq = S.game.lastRoll ? S.game.lastRoll.seq : 0;
+    }
+    S.reopening = !S.solo;
+    showRoom();
+    broadcast();
+    if (!S.solo) openHostPeer(true);
+    return true;
+  }
+
+  // 清掉沒反應的訪客。自己的頁面剛從休眠醒來時，先給大家一點時間
+  let lastSweep = Date.now();
+  function hostSweep() {
+    const now = Date.now(), slept = now - lastSweep > PING_EVERY * 2;
+    lastSweep = now;
+    for (const conn of [...S.conns.keys()]) {
+      if (slept) conn._seen = now;
+      else if (now - conn._seen > HOST_STALE) {
+        hostOnClose(conn);
+        try { conn.close(); } catch (e) { /* ignore */ }
+      }
+    }
+  }
+
+  /* ---------- 電腦玩家（由房主這一端代為出招） ---------- */
+  function startSolo() {
+    const name = getName();
+    if (!name) return;
+    dropConn(); // 取消還在進行中的連線
+    const old = S.peer;
+    S.peer = null;
+    if (old) old.destroy();
+    S.role = 'host';
+    S.solo = true;
+    S.disconnected = false;
+    S.myName = name;
+    S.room = '';
+    S.lobby = [{ id: myId, name, online: true, host: true }];
+    $('entryMsg').textContent = '';
+    setRoomInUrl('');
+    for (let i = 0; i < 3; i++) addBot();
+    showRoom();
+    broadcast();
+  }
+
+  function addBot() {
+    if (S.role !== 'host' || S.game || S.lobby.length >= MAX_PLAYERS) return;
+    let n = 1;
+    while (S.lobby.some((p) => p.name === '電腦' + n)) n++;
+    S.lobby.push({ id: 'b' + randStr(12), name: '電腦' + n, online: true, host: false, bot: true });
+  }
+
+  function removeBot(id) {
+    if (S.role !== 'host' || S.game) return;
+    S.lobby = S.lobby.filter((p) => !(p.bot && p.id === id));
+    broadcast();
+  }
+
+  function currentBot() {
+    if (S.role !== 'host' || !S.game || S.game.phase !== 'playing') return null;
+    const id = S.game.players[S.game.turn].id;
+    return S.lobby.find((p) => p.id === id && p.bot) || null;
+  }
+
+  function scheduleBot() {
+    if (S.botTimer || !currentBot()) return;
+    S.botTimer = setTimeout(() => {
+      S.botTimer = null;
+      const bot = currentBot();
+      if (!bot) return;
+      // 單人時，等玩家看完結算或詳情再繼續
+      if (S.solo && !$('modal').classList.contains('hidden')) { scheduleBot(); return; }
+      hostApply(bot.id, G.randomAction(S.game, bot.id));
+    }, BOT_DELAY);
   }
 
   function hostOnData(conn, msg) {
@@ -207,7 +367,7 @@
         return reject('這個玩家身分已在房間中');
       }
       if (S.game && !existing) return reject('遊戲已經開始，無法加入新玩家');
-      if (!existing && S.lobby.length >= 8) return reject('房間已滿（最多 8 人）');
+      if (!existing && S.lobby.length >= MAX_PLAYERS) return reject('房間已滿（最多 8 人）');
       // 若同一玩家有舊連線，先關掉
       for (const [c, info] of S.conns) {
         if (info.pid === id && c !== conn) { S.conns.delete(c); try { c.close(); } catch (e) { /* ignore */ } }
@@ -223,6 +383,7 @@
     }
     const info = S.conns.get(conn);
     if (!info) return;
+    if (msg.type === 'ping') { conn.send({ type: 'pong' }); return; }
     if (msg.type === 'action') {
       const err = hostApply(info.pid, msg.action || {});
       if (err) conn.send({ type: 'error', msg: err });
@@ -303,7 +464,9 @@
       } catch (e) { /* ignore */ }
     }
     S.view = S.game ? G.viewFor(S.game, myId) : null;
+    if (S.lobby.length) saveHost();
     render();
+    scheduleBot();
   }
 
   /* ================= 訪客 ================= */
@@ -312,51 +475,104 @@
     if (!name || !needPeer()) return;
     const code = (codeArg || $('roomInput').value).trim().toUpperCase();
     if (!/^[A-Z0-9]{6}$/.test(code)) { $('entryMsg').textContent = '請輸入 6 碼房號'; return; }
+    clearSave();
     S.role = 'guest';
+    S.solo = false;
     S.rejected = false;
     S.myName = name;
     S.room = code;
+    S.retries = 0;
     $('entryMsg').textContent = '連線中…';
-    if (S.peer) S.peer.destroy();
+    dropConn();
+    openGuestPeer();
+  }
+
+  const inRoom = () => S.lobby.length > 0; // 訪客：是否曾經成功進過房間
+
+  function openGuestPeer() {
+    const old = S.peer;
     const peer = new Peer();
     S.peer = peer;
-    peer.on('open', () => connectToHost());
-    peer.on('disconnected', () => { try { peer.reconnect(); } catch (e) { /* ignore */ } });
+    if (old) old.destroy();
+    keepSignalling(peer);
+    startJoinTimer();
+    peer.on('open', () => { if (S.peer === peer && !S.joined && !S.rejected) connectToHost(); });
     peer.on('error', (err) => {
+      if (S.peer !== peer || S.joined || S.rejected) return; // 還連著房主時，配對伺服器的問題不影響遊戲
       if (err.type === 'peer-unavailable') {
-        if (S.view || S.lobby.length) { S.disconnected = true; render(); scheduleReconnect(); }
-        else { $('entryMsg').textContent = '找不到房間 ' + code + '，請確認房號，或房主是否還開著頁面。'; S.role = null; }
-        return;
-      }
-      $('entryMsg').textContent = '連線錯誤：' + err.type;
+        connFailed('找不到房間 ' + S.room + '，請確認房號，或房主是否還開著頁面。');
+      } else if (peer.destroyed || !inRoom()) connFailed('連線錯誤：' + err.type);
     });
   }
 
-  function scheduleReconnect() {
-    if (S.reconnectTimer || S.rejected) return;
-    if (S.retries >= MAX_RETRIES) {
-      toast('無法重新連上房主，請確認房主還開著頁面後重新整理');
+  function dropConn() {
+    clearTimeout(S.joinTimer);
+    clearTimeout(S.reconnectTimer);
+    S.reconnectTimer = null;
+    S.joined = false;
+    const old = S.conn;
+    S.conn = null; // 先清掉，舊連線的 close 事件才不會被當成斷線
+    if (old) { try { old.close(); } catch (e) { /* ignore */ } }
+  }
+
+  // 連線可能一直沒有任何回應（也沒有錯誤），所以每次嘗試都要有時限
+  function startJoinTimer() {
+    clearTimeout(S.joinTimer);
+    S.joinTimer = setTimeout(() => { if (!S.joined) connFailed('連線逾時，請再試一次。'); }, JOIN_TIMEOUT);
+  }
+
+  // 這次連線失敗或中斷：曾經在房間裡就自動重試，否則回到首頁顯示原因
+  function connFailed(reason) {
+    if (S.role !== 'guest' || S.rejected) return;
+    dropConn();
+    if (!inRoom()) {
+      $('entryMsg').textContent = reason;
+      S.role = null;
+      if (S.peer) { const p = S.peer; S.peer = null; p.destroy(); }
       return;
     }
-    S.retries++;
-    S.reconnectTimer = setTimeout(() => {
-      S.reconnectTimer = null;
-      if (S.disconnected && S.peer && !S.peer.destroyed) connectToHost();
-    }, 3000);
+    S.disconnected = true;
+    if (S.retries < MAX_RETRIES) {
+      const delay = RETRY_DELAYS[Math.min(S.retries, RETRY_DELAYS.length - 1)];
+      S.retries++;
+      S.reconnectTimer = setTimeout(retryNow, delay);
+    }
+    render();
+  }
+
+  function retryNow() {
+    clearTimeout(S.reconnectTimer);
+    S.reconnectTimer = null;
+    if (S.role !== 'guest' || S.joined || S.rejected) return;
+    if (!S.peer || S.peer.destroyed) openGuestPeer();
+    else if (S.peer.disconnected || !S.peer.open) { startJoinTimer(); S.peer._wake(); } // 接回後 open 事件會繼續
+    else connectToHost();
+    render();
   }
 
   function connectToHost() {
+    dropConn();
+    startJoinTimer();
     const conn = S.peer.connect(PREFIX + S.room, { reliable: true });
+    if (!conn) { connFailed('連線失敗，請再試一次。'); return; }
     S.conn = conn;
     conn.on('open', () => {
-      S.disconnected = false;
-      S.retries = 0;
-      setRoomInUrl(S.room);
+      if (S.conn !== conn) return;
       conn.send({ type: 'join', id: myId, name: S.myName, token: sessionStorage.getItem('dune.token.' + S.room) || '' });
     });
     conn.on('data', (msg) => {
       if (S.conn !== conn || !msg || typeof msg !== 'object') return;
+      conn._seen = Date.now();
       if (msg.type === 'state') {
+        if (!S.joined) {
+          // 收到房主的狀態才算真正連上
+          clearTimeout(S.joinTimer);
+          S.joined = true;
+          S.retries = 0;
+          if (S.disconnected) toast('已重新連上房主');
+          S.disconnected = false;
+          setRoomInUrl(S.room);
+        }
         S.lobby = sanitizeLobby(msg.lobby);
         S.view = sanitizeView(msg.view);
         const gameNo = toInt(msg.gameNo, 0, 1e9);
@@ -366,7 +582,7 @@
           S.shownLeg = 0;
           S.shownFinal = false;
           S.animSeq = 0;
-          $('modal').classList.add('hidden');
+          closeModal();
         }
         showRoom();
         try { render(); } catch (e) { console.warn('render failed', e); }
@@ -378,21 +594,57 @@
         toast(toStr(msg.msg, 80));
       } else if (msg.type === 'reject') {
         $('entryMsg').textContent = toStr(msg.reason, 80);
+        dropConn();
         S.role = null;
         S.rejected = true;
+        S.disconnected = false;
         S.view = null;
         S.lobby = [];
         render();
         showEntry();
       }
     });
-    conn.on('close', () => {
-      if (S.conn !== conn || S.rejected) return;
-      S.disconnected = true;
-      render();
-      toast('與房主斷線，嘗試重新連線…');
-      scheduleReconnect();
-    });
+    const lost = () => { if (S.conn === conn) connFailed('與房主的連線中斷，請再試一次。'); };
+    conn.on('close', lost);
+    conn.on('error', lost);
+  }
+
+  /* ---------- 定期確認對方還在 ---------- */
+  let lastBeat = Date.now();
+  function guestBeat() {
+    const now = Date.now(), slept = now - lastBeat > PING_EVERY * 2;
+    lastBeat = now;
+    const conn = S.conn;
+    if (!S.joined || !conn) return;
+    if (now - conn._seen > GUEST_STALE) {
+      if (!slept) { connFailed(''); return; }
+      conn._seen = now - GUEST_STALE + PING_EVERY; // 剛從休眠醒來：再給一次報到的機會
+    }
+    if (conn.open) { try { conn.send({ type: 'ping' }); } catch (e) { /* ignore */ } }
+  }
+  setInterval(() => {
+    if (S.role === 'host' && !S.solo) hostSweep();
+    else if (S.role === 'guest') guestBeat();
+  }, PING_EVERY);
+
+  // 切回頁面或網路恢復時，立刻確認連線，不用等下一次重試
+  function wakeUp() {
+    if (!S.role || S.solo) return;
+    if (S.role === 'guest' && S.disconnected) { if (S.reconnectTimer || S.retries >= MAX_RETRIES) { S.retries = 0; retryNow(); } return; }
+    if (S.role === 'guest') guestBeat();
+    if (S.peer && S.peer.disconnected && !S.peer.destroyed && S.peer._wake) S.peer._wake();
+  }
+
+  // 離開房間：清掉存檔，回到首頁
+  function leaveRoom() {
+    const text = S.role === 'host' ? (S.solo ? '確定離開？這一局不會保留。' : '確定離開？你是房主，離開後這個房間就會結束。') : '確定離開房間？';
+    if (!confirm(text)) return;
+    S.leaving = true;
+    clearSave();
+    const u = new URL(location.href);
+    u.search = '';
+    u.hash = '';
+    location.href = u.toString();
   }
 
   /* ================= 行動 ================= */
@@ -428,7 +680,76 @@
     if (!danmakuOn) setDanmakuOn(true); // 自己發了就打開，不然會看不到
   }
 
+  /* ---------- 語音唸彈幕（用瀏覽器內建語音，每個人自己開關） ---------- */
+  const synth = window.speechSynthesis && window.SpeechSynthesisUtterance ? window.speechSynthesis : null;
+  let voiceOn = !!synth && localStorage.getItem('dune.voice') === 'on';
+  let voiceQueue = [];
+  let speaking = null; // 正在唸的那一則；保留參照，避免被回收後收不到結束事件
+  let voiceTimer = null;
+
+  function chineseVoice() {
+    const norm = (v) => v.lang.replace('_', '-').toLowerCase();
+    const all = synth.getVoices();
+    return all.find((v) => norm(v) === 'zh-tw') || all.find((v) => /^(zh|cmn)/.test(norm(v))) || null;
+  }
+
+  function speakNext() {
+    if (speaking || !voiceOn) return;
+    const now = performance.now();
+    voiceQueue = voiceQueue.filter((q) => now - q.at < VOICE_STALE);
+    const item = voiceQueue.shift();
+    if (!item) return;
+    const u = new SpeechSynthesisUtterance(item.text);
+    const voice = chineseVoice();
+    u.lang = 'zh-TW';
+    if (voice) { u.voice = voice; u.lang = voice.lang; }
+    u.rate = 1.1;
+    speaking = u;
+    const done = () => {
+      if (speaking !== u) return;
+      clearTimeout(voiceTimer);
+      speaking = null;
+      speakNext();
+    };
+    u.onend = done;
+    u.onerror = done;
+    // 有些瀏覽器偶爾不會回報唸完，逾時就跳下一則
+    voiceTimer = setTimeout(() => { if (speaking === u) { synth.cancel(); done(); } }, 15000);
+    synth.speak(u);
+  }
+
+  function say(text) {
+    if (!voiceOn) return;
+    voiceQueue.push({ text, at: performance.now() });
+    if (voiceQueue.length > VOICE_QUEUE) voiceQueue.shift();
+    speakNext();
+  }
+
+  function stopVoice() {
+    voiceQueue = [];
+    speaking = null;
+    clearTimeout(voiceTimer);
+    if (synth) synth.cancel();
+  }
+
+  function setVoiceOn(on, announce) {
+    voiceOn = on && !!synth;
+    localStorage.setItem('dune.voice', voiceOn ? 'on' : 'off');
+    const b = $('voiceToggle');
+    b.classList.toggle('hidden', !synth);
+    b.textContent = voiceOn ? '🔊' : '🔇';
+    b.title = voiceOn ? '語音唸彈幕：開' : '語音唸彈幕：關';
+    b.setAttribute('aria-label', '語音唸彈幕');
+    b.setAttribute('aria-pressed', String(voiceOn));
+    if (!voiceOn) stopVoice();
+    if (!announce) return;
+    toast(b.title);
+    // 手機要在點擊當下先發聲一次，之後才准許自動唸
+    if (voiceOn) say('語音已開啟');
+  }
+
   function showDanmaku(pid, name, text) {
+    if (danmakuOn && text && pid !== myId) say(name + '說：' + text);
     const layer = $('danmakuLayer');
     if (!danmakuOn || !text || layer.childElementCount >= DANMAKU_ACTIVE) return;
     const el = document.createElement('div');
@@ -471,9 +792,23 @@
   function setDanmakuOn(on) {
     danmakuOn = on;
     localStorage.setItem('dune.danmaku', on ? 'on' : 'off');
-    if (!on) { $('danmakuLayer').textContent = ''; laneFreeAt = []; }
+    if (!on) { $('danmakuLayer').textContent = ''; laneFreeAt = []; stopVoice(); }
     $('danmakuToggle').textContent = on ? '彈幕：開' : '彈幕：關';
     $('danmakuToggle').setAttribute('aria-pressed', String(on));
+  }
+
+  // 手機鍵盤彈出時，瀏覽器只縮小「看得到的範圍」，固定定位的元素會跑到畫面外。
+  // 這裡把可見範圍寫進 CSS 變數，讓彈幕和輸入列都留在鍵盤上方。
+  function syncViewport() {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const covered = window.innerHeight - vv.height;
+    const open = document.activeElement === $('danmakuInput') && vv.scale < 1.05 && covered > 80;
+    const st = document.documentElement.style;
+    document.body.classList.toggle('kb-open', open);
+    st.setProperty('--vv-top', (open ? Math.max(0, vv.offsetTop) : 0) + 'px');
+    st.setProperty('--vv-h', (open ? vv.height : window.innerHeight) + 'px');
+    st.setProperty('--kb', (open ? Math.max(0, covered - vv.offsetTop) : 0) + 'px');
   }
 
   /* ================= 畫面 ================= */
@@ -481,7 +816,11 @@
   function showRoom() {
     $('entry').classList.add('hidden');
     $('room').classList.remove('hidden');
+    $('roomTitle').textContent = S.solo ? '電腦模式' : '房間';
     $('roomCode').textContent = S.room;
+    $('roomCode').classList.toggle('hidden', S.solo);
+    $('inviteBox').classList.toggle('hidden', S.solo);
+    if (S.solo) return;
     $('inviteLink').value = inviteUrl(S.room);
   }
 
@@ -523,6 +862,7 @@
       const [r, c] = cellGridPos(pos);
       const cls = ['cell'];
       if (canPlace.has(pos)) cls.push('can-place');
+      const gaps = Math.max(1, v.stacks[pos].length - 1); // 疊了幾層，給 CSS 算重疊量
       let inner = '<span class="num">' + pos + '</span>';
       for (const camel of v.stacks[pos]) inner += camelSVG(camel, movedSet.has(camel) ? 'moved' : '');
       const t = v.tiles[pos];
@@ -531,11 +871,12 @@
         inner += '<div class="tile-marker ' + t.type + '">' + (t.type === 'oasis' ? '<span>綠洲</span><span>+1</span>' : '<span>蜃樓</span><span>−1</span>') +
           '<small>' + esc(owner ? owner.name : '') + '</small></div>';
       }
-      html += '<div class="' + cls.join(' ') + '" data-pos="' + pos + '" style="grid-row:' + r + ';grid-column:' + c + '">' + inner + '</div>';
+      html += '<div class="' + cls.join(' ') + '" data-pos="' + pos + '" style="--gaps:' + gaps + ';grid-row:' + r + ';grid-column:' + c + '">' + inner + '</div>';
     }
+    const finGaps = Math.max(1, v.stacks.slice(17).reduce((n, s) => n + s.length, 0) - 1);
     let fin = '<span class="num">終點</span>';
     for (let p = 17; p < v.stacks.length; p++) for (const camel of v.stacks[p]) fin += camelSVG(camel, movedSet.has(camel) ? 'moved' : '');
-    html += '<div class="cell finish" style="grid-row:2;grid-column:1">' + fin + '</div>';
+    html += '<div class="cell finish" style="--gaps:' + finGaps + ';grid-row:2;grid-column:1">' + fin + '</div>';
     track.innerHTML = html;
   }
 
@@ -550,7 +891,7 @@
     const cur = v.players[v.turn];
 
     // 狀態列
-    $('statusbar').textContent = '房號 ' + S.room + ' · 第 ' + v.leg + ' 賽段' + (S.disconnected ? ' · ⚠ 連線中斷' : '');
+    $('statusbar').textContent = (S.solo ? '電腦模式' : '房號 ' + S.room) + ' · 第 ' + v.leg + ' 賽段' + (S.disconnected ? ' · ⚠ 連線中斷' : '');
 
     // 回合提示
     const banner = $('turnBanner');
@@ -574,7 +915,7 @@
       fx.innerHTML = '<div class="die big bg-' + v.lastRoll.camel + '">' + v.lastRoll.value + '</div><div>' +
         esc(by ? by.name : '') + ' 擲出 ' + G.cname(v.lastRoll.camel) + ' ' + v.lastRoll.value + ' 點</div>';
     } else {
-      fx.textContent = v.log[v.log.length - 1] || '';
+      fx.innerHTML = '<div>' + esc(v.log[v.log.length - 1] || '') + '</div>';
     }
 
     // 賽段下注
@@ -600,38 +941,30 @@
     const used = me ? me.overallUsed : [];
     let og = '<div></div>' + G.CAMELS.map((c) => '<div class="swatch bg-' + c + '" title="' + G.cname(c) + '"></div>').join('');
     for (const [kind, label] of [['win', '冠軍'], ['lose', '墊底']]) {
-      og += '<div>' + label + '</div>' + G.CAMELS.map((c) =>
+      const bets = kind === 'win' ? v.winBets : v.loseBets;
+      const mineHere = bets.filter((b) => b.playerId === myId).map((b) => b.camel);
+      og += '<div class="ov-label"><span class="only-m">總</span>' + label + '<small class="only-m">已押 ' + bets.length + ' 張</small></div>' + G.CAMELS.map((c) =>
         '<button class="btn" data-overall="' + kind + '" data-camel="' + c + '"' + (mine && !used.includes(c) ? '' : ' disabled') + '>' +
-        (used.includes(c) ? '✓' : '押') + '</button>').join('');
+        (mineHere.includes(c) ? '✓' : used.includes(c) ? '—' : '押') + '</button>').join('');
     }
     const myBets = [];
     v.winBets.forEach((b) => { if (b.playerId === myId && b.camel) myBets.push('冠軍：' + G.cname(b.camel)); });
     v.loseBets.forEach((b) => { if (b.playerId === myId && b.camel) myBets.push('墊底：' + G.cname(b.camel)); });
-    og += '<div style="grid-column:1/-1;font-weight:400;color:var(--muted)">我的總下注：' + (myBets.length ? myBets.join('、') : '尚無') +
+    og += '<div class="ov-note" style="grid-column:1/-1;font-weight:400;color:var(--muted)">我的總下注：' + (myBets.length ? myBets.join('、') : '尚無') +
       '　｜　冠軍卡 ' + v.winBets.length + ' 張、墊底卡 ' + v.loseBets.length + ' 張</div>';
     $('overallBets').innerHTML = og;
 
     // 玩家
-    $('players').innerHTML = v.players.map((p, i) => {
-      const lp = S.lobby.find((x) => x.id === p.id);
-      const online = lp ? lp.online : true;
-      const cls = ['player'];
-      if (i === v.turn && v.phase === 'playing') cls.push('turn');
-      if (!online) cls.push('offline');
-      const bets = p.legBets.map((b) => '<span class="chip bg-' + b.camel + '">' + b.value + '</span>').join('');
-      return '<div class="' + cls.join(' ') + '"><div class="top"><span>' + esc(p.name) +
-        (p.id === myId ? ' <span class="tag">你</span>' : '') + (lp && lp.host ? ' <span class="tag">房主</span>' : '') +
-        (!online ? ' <span class="tag">離線</span>' : '') + '</span><span class="money">' + p.money + '</span></div>' +
-        '<div class="meta">金字塔票×' + p.tickets + (p.tile ? '　沙漠板@' + p.tile : '') + '　總下注 ' + (p.overallCount || 0) + ' 張' +
-        (bets ? '　賽段：' + bets : '') + '</div></div>';
-    }).join('');
+    $('players').innerHTML = playersHtml(v);
+    $('players').classList.toggle('many', v.players.length > 4);
     const curLobby = S.lobby.find((x) => cur && x.id === cur.id);
     $('skipBtn').classList.toggle('hidden', !(S.role === 'host' && v.phase === 'playing' && curLobby && !curLobby.online));
 
     // 紀錄
     const log = $('log');
-    log.innerHTML = v.log.slice(-80).map((l) => '<li>' + esc(l) + '</li>').join('');
+    log.innerHTML = logHtml(v);
     log.scrollTop = log.scrollHeight;
+    if (S.detail) showDetail(v);
 
     // 結算視窗
     if (v.phase === 'ended' && !S.shownFinal) {
@@ -643,9 +976,39 @@
     }
   }
 
+  const logHtml = (v) => v.log.slice(-80).map((l) => '<li>' + esc(l) + '</li>').join('');
+
+  function playersHtml(v) {
+    return v.players.map((p, i) => {
+      const lp = S.lobby.find((x) => x.id === p.id);
+      const online = lp ? lp.online : true;
+      const cls = ['player'];
+      if (i === v.turn && v.phase === 'playing') cls.push('turn');
+      if (!online) cls.push('offline');
+      const bets = p.legBets.map((b) => '<span class="chip bg-' + b.camel + '">' + b.value + '</span>').join('');
+      return '<div class="' + cls.join(' ') + '"><div class="top"><span class="who">' + esc(p.name) +
+        (p.id === myId ? ' <span class="tag">你</span>' : '') + (lp && lp.host ? ' <span class="tag host">房主</span>' : '') +
+        (!online ? ' <span class="tag">離線</span>' : '') + '</span><span class="money">' + p.money + '</span></div>' +
+        '<div class="meta"><span class="meta-text">金字塔票×' + p.tickets + (p.tile ? '　沙漠板@' + p.tile : '') + '　總下注 ' + (p.overallCount || 0) + ' 張' +
+        (bets ? '　賽段：' : '') + '</span>' + bets + '</div></div>';
+    }).join('');
+  }
+
+  // 手機版：玩家完整資訊與紀錄放在這個視窗，主畫面才不用捲動
+  function showDetail(v) {
+    S.detail = true;
+    $('modalBody').innerHTML = '<h3>玩家</h3><div class="players">' + playersHtml(v) + '</div>' +
+      '<h3 class="detail-log">紀錄</h3><ol class="log">' + logHtml(v) + '</ol><button class="btn wide" data-leave>離開房間</button>';
+    $('modal').classList.remove('hidden');
+    const log = $('modalBody').querySelector('.log');
+    log.scrollTop = log.scrollHeight;
+  }
+  function closeModal() { S.detail = false; $('modal').classList.add('hidden'); }
+
   const fmt = (n) => '<span class="' + (n > 0 ? 'pos' : n < 0 ? 'neg' : '') + '">' + (n > 0 ? '+' : '') + n + '</span>';
 
   function showLegResult(r) {
+    S.detail = false;
     $('modalBody').innerHTML = '<h2>第 ' + r.leg + ' 賽段結算</h2><p>第一名：' + G.cname(r.first) + '　第二名：' + G.cname(r.second) + '</p>' +
       '<table><tr><th>玩家</th><th>下注牌</th><th>變化</th></tr>' +
       r.rows.map((x) => '<tr><td>' + esc(x.name) + '</td><td>' + (esc(x.details.join('、')) || '—') + '</td><td>' + fmt(x.delta) + '</td></tr>').join('') +
@@ -654,6 +1017,7 @@
   }
 
   function showFinal(v) {
+    S.detail = false;
     const f = v.finalResult;
     const leg = v.lastLegResult;
     let html = '<h2>🏁 比賽結束</h2><p>總冠軍：' + G.cname(f.winner) + '　總墊底：' + G.cname(f.loser) + '</p>';
@@ -666,25 +1030,38 @@
     $('modalBody').innerHTML = html;
     $('modal').classList.remove('hidden');
     const again = $('againBtn');
-    if (again) again.onclick = () => { $('modal').classList.add('hidden'); hostStart(); };
+    if (again) again.onclick = () => { closeModal(); hostStart(); };
   }
 
   function renderLobby() {
     $('lobbyPlayers').innerHTML = S.lobby.map((p) => '<li><span>' + esc(p.name) + (p.id === myId ? '（你）' : '') + '</span><span>' +
-      (p.host ? '房主' : '') + '</span></li>').join('');
+      (p.host ? '房主' : p.bot ? (S.role === 'host' ? '<button class="btn bot-del" data-bot="' + esc(p.id) + '">移除</button>' : '電腦') : '') + '</span></li>').join('');
     const isHost = S.role === 'host';
+    $('addBotBtn').classList.toggle('hidden', !isHost);
+    $('addBotBtn').disabled = S.lobby.length >= MAX_PLAYERS;
     $('startBtn').classList.toggle('hidden', !isHost);
     $('startBtn').disabled = S.lobby.length < 2;
     $('roomMsg').textContent = isHost
-      ? (S.lobby.length < 2 ? '等待朋友加入…（至少 2 人）' : '人數到齊就可以開始！')
+      ? (S.lobby.length < 2 ? (S.solo ? '至少要有 1 個電腦玩家' : '等待朋友加入，或加入電腦…（至少 2 人）') : '人數到齊就可以開始！')
       : (S.disconnected ? '與房主斷線，重新連線中…' : '等待房主開始遊戲…');
-    $('statusbar').textContent = S.room ? '房號 ' + S.room + ' · ' + S.lobby.length + ' 人' : '';
+    $('statusbar').textContent = S.solo ? '電腦模式' : S.room ? '房號 ' + S.room + ' · ' + S.lobby.length + ' 人' : '';
+  }
+
+  function renderNetBar() {
+    const show = S.reopening || S.disconnected;
+    $('netBar').classList.toggle('hidden', !show);
+    if (!show) return;
+    const gaveUp = !S.reopening && !S.reconnectTimer && S.retries >= MAX_RETRIES && !S.conn;
+    $('netMsg').textContent = S.reopening ? '正在重新開啟房間…' : gaveUp ? '連不上房主，請確認房主還開著頁面' : '與房主斷線，重連中…' + (S.retries ? '（第 ' + S.retries + ' 次）' : '');
+    $('reconnectBtn').classList.toggle('hidden', S.reopening);
   }
 
   function render() {
-    const inRoom = S.lobby.length > 0;
-    $('danmakuBar').classList.toggle('hidden', !inRoom);
-    document.body.classList.toggle('has-danmaku', inRoom);
+    const chat = S.lobby.length > 0 && !S.solo; // 單人時沒有人可以聊，不顯示彈幕列
+    $('danmakuBar').classList.toggle('hidden', !chat);
+    document.body.classList.toggle('has-danmaku', chat);
+    renderNetBar();
+    document.body.classList.toggle('in-game', !!S.view);
     if (S.view) {
       $('lobby').classList.add('hidden');
       $('game').classList.remove('hidden');
@@ -692,12 +1069,20 @@
     } else {
       $('game').classList.add('hidden');
       $('lobby').classList.remove('hidden');
-      if (S.room) renderLobby();
+      if (S.room || S.solo) renderLobby();
     }
   }
 
   /* ================= 事件 ================= */
   $('hostBtn').onclick = startHost;
+  $('soloBtn').onclick = startSolo;
+  $('reconnectBtn').onclick = () => { S.retries = 0; retryNow(); };
+  document.addEventListener('click', (e) => { if (e.target.closest('[data-leave]')) leaveRoom(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) wakeUp(); });
+  window.addEventListener('online', wakeUp);
+  $('addBotBtn').onclick = () => { addBot(); broadcast(); };
+  $('lobbyPlayers').onclick = (e) => { const b = e.target.closest('[data-bot]'); if (b) removeBot(b.dataset.bot); };
+  $('detailBtn').onclick = () => { if (S.view) showDetail(S.view); };
   $('joinBtn').onclick = () => startJoin();
   $('roomInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') startJoin(); });
   $('startBtn').onclick = hostStart;
@@ -731,15 +1116,32 @@
     if (c && S.tileMode) act({ type: 'tile', pos: +c.dataset.pos, tileType: S.tileMode });
   };
   $('danmakuSend').onclick = sendDanmaku;
+  // 按「發送」時不要讓輸入框失焦，鍵盤才不會收起來，可以連續發
+  $('danmakuSend').addEventListener('mousedown', (e) => e.preventDefault());
+  $('danmakuInput').addEventListener('focus', syncViewport);
+  $('danmakuInput').addEventListener('blur', syncViewport);
+  window.addEventListener('resize', syncViewport);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', syncViewport);
+    window.visualViewport.addEventListener('scroll', syncViewport);
+  }
   $('danmakuInput').addEventListener('keydown', (e) => {
     // 注音等輸入法選字時的 Enter 不算送出（Safari 用 keyCode 229 判斷）
     if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) sendDanmaku();
   });
   $('danmakuToggle').onclick = () => setDanmakuOn(!danmakuOn);
   setDanmakuOn(danmakuOn);
-  $('modalClose').onclick = () => $('modal').classList.add('hidden');
+  $('voiceToggle').onclick = () => {
+    if (!voiceOn && !danmakuOn) setDanmakuOn(true); // 彈幕關著就不會唸，一起打開
+    setVoiceOn(!voiceOn, true);
+  };
+  setVoiceOn(voiceOn);
+  // 重新整理後語音仍是開的：第一次點擊時用無聲的一則取得發聲許可
+  if (voiceOn) document.addEventListener('click', () => { if (voiceOn && !speaking) synth.speak(new SpeechSynthesisUtterance('')); }, { once: true });
+  window.addEventListener('pagehide', stopVoice);
+  $('modalClose').onclick = closeModal;
   window.addEventListener('beforeunload', (e) => {
-    if (S.role === 'host' && S.game && S.game.phase === 'playing') { e.preventDefault(); e.returnValue = ''; }
+    if (!S.leaving && !S.solo && S.role === 'host' && S.game && S.game.phase === 'playing') { e.preventDefault(); e.returnValue = ''; }
   });
 
   // 預填
@@ -747,9 +1149,11 @@
   if (savedName) $('nameInput').value = savedName;
   const params = new URLSearchParams(location.search);
   const roomParam = (params.get('room') || '').toUpperCase();
-  if (roomParam) {
+  if (resumeHost(roomParam)) {
+    // 房主重新整理：已從存檔接回
+  } else if (roomParam) {
     $('roomInput').value = roomParam;
-    // 重新整理時自動重連（房主自己的房號除外：房主重整後原房間就消失了）
+    // 重新整理時自動重連（房主自己的房號除外：存檔不在就表示房間已經結束）
     if (savedName && sessionStorage.getItem('dune.hostRoom') !== roomParam) startJoin(roomParam);
     else if (!savedName) $('entryMsg').textContent = '輸入暱稱後按「加入」即可進入房間 ' + roomParam;
   }

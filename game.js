@@ -306,6 +306,30 @@
     return v;
   }
 
+  /* ---------- 電腦玩家：完全隨機 ---------- */
+  // 先從目前做得到的行動種類裡隨機挑一種，再隨機決定內容
+  function randomAction(state, pid, rng) {
+    const r = rng || Math.random;
+    const pick = (a) => a[Math.floor(r() * a.length)];
+    const me = state.players[playerIndex(state, pid)];
+    const groups = [[{ type: 'roll' }]];
+    groups.push(CAMELS.filter((c) => state.legStacks[c].length).map((camel) => ({ type: 'legBet', camel })));
+    const tiles = [];
+    for (const pos of validTilePositions(state, pid)) {
+      for (const tileType of ['oasis', 'mirage']) {
+        if (me.tile === pos && state.tiles[pos].type === tileType) continue; // 原地放同一種不算行動
+        tiles.push({ type: 'tile', pos, tileType });
+      }
+    }
+    groups.push(tiles);
+    const overall = [];
+    for (const camel of CAMELS) {
+      if (!me.overallUsed.includes(camel)) overall.push({ type: 'overall', kind: 'win', camel }, { type: 'overall', kind: 'lose', camel });
+    }
+    groups.push(overall);
+    return pick(pick(groups.filter((g) => g.length)));
+  }
+
   /* ---------- 自測 ---------- */
   function selfTest() {
     const results = [];
@@ -406,12 +430,27 @@
     }
     check('隨機模擬 200 局皆正常結束', okRuns === 200);
 
+    // 電腦玩家：每一步都必須合法，且每局都能結束
+    let botRuns = 0, botIllegal = 0;
+    for (let g = 0; g < 200; g++) {
+      let st = createGame(['a', 'b', 'c', 'd'].map((id) => ({ id, name: id })));
+      let guard = 0;
+      while (st.phase === 'playing' && guard++ < 5000) {
+        const pid = st.players[st.turn].id;
+        const res = applyAction(st, pid, randomAction(st, pid));
+        if (!res.ok) { botIllegal++; break; }
+        st = res.state;
+      }
+      if (st.phase === 'ended') botRuns++;
+    }
+    check('電腦玩家 200 局皆合法且正常結束', botRuns === 200 && botIllegal === 0);
+
     const pass = results.every((r) => r.startsWith('✔'));
     return { pass, results };
   }
 
   global.DuneGame = {
     CAMELS, CAMEL_NAMES, TRACK_LEN, cname,
-    createGame, applyAction, viewFor, ranking, findCamel, validTilePositions, canPlaceTile, winnerNames, selfTest,
+    createGame, applyAction, viewFor, ranking, findCamel, validTilePositions, canPlaceTile, winnerNames, randomAction, selfTest,
   };
 })(typeof window !== 'undefined' ? window : globalThis);
