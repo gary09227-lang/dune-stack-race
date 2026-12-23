@@ -1057,7 +1057,7 @@
   }
 
   function render() {
-    const chat = S.lobby.length > 0 && !S.solo; // 單人時沒有人可以聊，不顯示彈幕列
+    const chat = S.lobby.length > 0; // 進房間後才顯示彈幕列（電腦模式也有）
     $('danmakuBar').classList.toggle('hidden', !chat);
     document.body.classList.toggle('has-danmaku', chat);
     renderNetBar();
